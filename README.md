@@ -1,7 +1,5 @@
 # Caspian SDK Concurrency Strategies
 
-> **Note**: This repository contains an independent implementation of concurrency strategies for overlapping messages in the Caspian SDK, originally developed as an upstream contribution. It serves as a technical portfolio project to showcase the engineering work, architectural design, and rigorous testing involved in solving complex concurrency problems for event-driven systems.
-
 ## What this project is
 This project provides an advanced concurrency management system for event-driven bots and agents built with the Caspian SDK. It introduces explicit strategies for handling overlapping messages (messages arriving in the same conversation while a previous message is still being processed). 
 

@@ -648,6 +648,87 @@ def test_debounce_close_cancels_timer():
     
     assert len(seen) == 0
 
+
+def test_debounce_close_while_in_flight_cleans_up_conversation():
+    """
+    Proof: calling close() while a worker is in flight and a debounce timer is
+    pending clears debounce state so the worker cleans up the conversation entry
+    on exit.
+    """
+    events = [
+        _message_event(1, "first"),
+        _message_event(2, "second"),
+    ]
+    client = _client(_one_shot([events[0]]))
+    seen: list[str] = []
+
+    first_started = threading.Event()
+    first_finish = threading.Event()
+
+    @client.on_message
+    def handler(message):
+        seen.append(message.text)
+        if message.text == "first":
+            first_started.set()
+            first_finish.wait(timeout=5.0)
+
+    t1 = threading.Thread(
+        target=client.dispatch_pending,
+        kwargs={"on_overlap": "debounce", "debounce_ms": 20},
+        daemon=True,
+    )
+    t1.start()
+    assert first_started.wait(timeout=2.0)
+
+    # Worker for msg 1 is now in flight. Dispatch msg 2 so a debounce timer is armed.
+    # Wait for dispatch_pending's second (empty) poll so t2 has finished all HTTP
+    # calls and is parked in timer.join() before we call client.close().
+    second_poll_done = threading.Event()
+    inner_mock = _one_shot([events[1]])
+
+    def second_client_handler(request: httpx.Request) -> httpx.Response:
+        resp = inner_mock(request)
+        if request.url.path == "/v1/events" and resp.json() == []:
+            second_poll_done.set()
+        return resp
+
+    client._http = httpx.Client(
+        transport=httpx.MockTransport(second_client_handler), base_url="http://gw.test"
+    )
+    t2 = threading.Thread(
+        target=client.dispatch_pending,
+        kwargs={"on_overlap": "debounce", "debounce_ms": 500},
+        daemon=True,
+    )
+    t2.start()
+
+    assert second_poll_done.wait(timeout=2.0), "second dispatch_pending never reached idle poll"
+
+    with client._conv_states_lock:
+        state = client._conv_states.get("conv_1")
+        assert state is not None
+        with state.lock:
+            assert state.debounce_timer is not None, "debounce timer was never armed"
+
+    # Close while msg 1's worker is still in flight and msg 2's timer is pending.
+    try:
+        client.close()
+
+        with client._conv_states_lock:
+            state = client._conv_states.get("conv_1")
+            assert state is not None, "conversation deleted while worker still in flight"
+            with state.lock:
+                assert state.debounce_timer is None
+                assert state.debounce_message is None
+    finally:
+        first_finish.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+    assert seen == ["first"]
+    with client._conv_states_lock:
+        assert "conv_1" not in client._conv_states
+
 def test_parallel_burst_runs_all_concurrently():
     events = [
         _message_event(1, "first"),

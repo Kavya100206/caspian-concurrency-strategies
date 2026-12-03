@@ -270,10 +270,14 @@ class CommClient:
         # transport. This is a known limitation treated the same as listen()'s
         # shutdown gap.
         with self._conv_states_lock:
-            for state in self._conv_states.values():
+            for conv_id, state in list(self._conv_states.items()):
                 with state.lock:
                     if state.debounce_timer:
                         state.debounce_timer.cancel()
+                        state.debounce_timer = None
+                        state.debounce_message = None
+                    if state.in_flight_count == 0 and not state.pending:
+                        del self._conv_states[conv_id]
         self._http.close()
 
     def _request(

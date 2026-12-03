@@ -659,7 +659,16 @@ def test_debounce_close_while_in_flight_cleans_up_conversation():
         _message_event(1, "first"),
         _message_event(2, "second"),
     ]
-    client = _client(_one_shot([events[0]]))
+    first_poll_done = threading.Event()
+    first_mock = _one_shot([events[0]])
+
+    def first_client_handler(request: httpx.Request) -> httpx.Response:
+        resp = first_mock(request)
+        if request.url.path == "/v1/events" and resp.json() == []:
+            first_poll_done.set()
+        return resp
+
+    client = _client(first_client_handler)
     seen: list[str] = []
 
     first_started = threading.Event()
@@ -679,10 +688,12 @@ def test_debounce_close_while_in_flight_cleans_up_conversation():
     )
     t1.start()
     assert first_started.wait(timeout=2.0)
+    assert first_poll_done.wait(timeout=2.0), "first dispatch_pending never reached idle poll"
 
-    # Worker for msg 1 is now in flight. Dispatch msg 2 so a debounce timer is armed.
-    # Wait for dispatch_pending's second (empty) poll so t2 has finished all HTTP
-    # calls and is parked in timer.join() before we call client.close().
+    # Worker for msg 1 is now in flight and t1 has finished polling on the original
+    # transport. Dispatch msg 2 so a debounce timer is armed, and wait for t2's
+    # second (empty) poll so t2 has finished all HTTP calls and is parked in
+    # timer.join() before we call client.close().
     second_poll_done = threading.Event()
     inner_mock = _one_shot([events[1]])
 

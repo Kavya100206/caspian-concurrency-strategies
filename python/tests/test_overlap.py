@@ -660,15 +660,30 @@ def test_debounce_close_while_in_flight_cleans_up_conversation():
         _message_event(2, "second"),
     ]
     first_poll_done = threading.Event()
-    first_mock = _one_shot([events[0]])
+    second_poll_done = threading.Event()
+    serve_second = threading.Event()
+    served_first = False
+    served_second = False
+    http_lock = threading.Lock()
 
-    def first_client_handler(request: httpx.Request) -> httpx.Response:
-        resp = first_mock(request)
-        if request.url.path == "/v1/events" and resp.json() == []:
-            first_poll_done.set()
-        return resp
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal served_first, served_second
+        if request.url.path != "/v1/events":
+            return httpx.Response(200, json={"ok": True})
+        with http_lock:
+            if not serve_second.is_set():
+                if not served_first:
+                    served_first = True
+                    return httpx.Response(200, json=[events[0]])
+                first_poll_done.set()
+                return httpx.Response(200, json=[])
+            if not served_second:
+                served_second = True
+                return httpx.Response(200, json=[events[1]])
+            second_poll_done.set()
+            return httpx.Response(200, json=[])
 
-    client = _client(first_client_handler)
+    client = _client(http_handler)
     seen: list[str] = []
 
     first_started = threading.Event()
@@ -690,22 +705,11 @@ def test_debounce_close_while_in_flight_cleans_up_conversation():
     assert first_started.wait(timeout=2.0)
     assert first_poll_done.wait(timeout=2.0), "first dispatch_pending never reached idle poll"
 
-    # Worker for msg 1 is now in flight and t1 has finished polling on the original
-    # transport. Dispatch msg 2 so a debounce timer is armed, and wait for t2's
-    # second (empty) poll so t2 has finished all HTTP calls and is parked in
-    # timer.join() before we call client.close().
-    second_poll_done = threading.Event()
-    inner_mock = _one_shot([events[1]])
-
-    def second_client_handler(request: httpx.Request) -> httpx.Response:
-        resp = inner_mock(request)
-        if request.url.path == "/v1/events" and resp.json() == []:
-            second_poll_done.set()
-        return resp
-
-    client._http = httpx.Client(
-        transport=httpx.MockTransport(second_client_handler), base_url="http://gw.test"
-    )
+    # Worker for msg 1 is now in flight and t1 has finished polling.
+    # Switch the single mock handler to serve msg 2, dispatch it so a debounce
+    # timer is armed, and wait for t2's second (empty) poll so t2 has finished
+    # all HTTP calls and is parked in timer.join() before we call client.close().
+    serve_second.set()
     t2 = threading.Thread(
         target=client.dispatch_pending,
         kwargs={"on_overlap": "debounce", "debounce_ms": 500},
